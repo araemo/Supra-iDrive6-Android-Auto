@@ -32,7 +32,7 @@ volatile sig_atomic_t interrupted = 0;
 uint32_t probeTxType = 0;   // --visual ... --tx: MOST transmission type of the probe's HUDTerminal calls
 
 // --yes --hold-seconds: no keyboard. Stop with SIGTERM (kill) or by creating this file.
-const char* const kStopFile = "/tmp/hudprobe.stop";
+const char* const kStopFile = "/dev/shmem/hudprobe.stop";   // scratch lives in /dev/shmem on the unit (see pf_aa, favourite_overlay)
 
 enum ProbeReply { kAccepted, kRefused, kUnconfirmed, kNotSent };
 
