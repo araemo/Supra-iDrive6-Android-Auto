@@ -263,5 +263,18 @@ int main() {
     assert(downs == 2 && ups == 2);
 
     printf("test_touch OK\n");
+    {   // a finger whose "up" is lost while non-touch messages keep arriving (F30 retrofit): the idle release fires
+        printf("lost up under non-touch traffic:\n");
+        const size_t b = evCount();
+        send3(1, 300, 200, 0, 0, 0);
+        loseMessage();                                // its "up" never arrives
+        for (int k = 0; k < 25; ++k) sendOther(0x5ec0u + (unsigned)k);   // ~750 ms of non-touch messages only
+        pthread_mutex_lock(&g_mx);
+        bool released = false;
+        for (size_t k = b; k < g_ev.size(); ++k) if (g_ev[k].action == 1) released = true;
+        pthread_mutex_unlock(&g_mx);
+        assert(released);
+    }
+
     return 0;
 }

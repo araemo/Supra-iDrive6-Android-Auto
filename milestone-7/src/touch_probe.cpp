@@ -338,7 +338,9 @@ void* forwardMain(void* p) {
 
         struct timeval now;
         gettimeofday(&now, NULL);
-        if (sr == 0) {
+        // The idle release runs on every pass, not only when the socket is quiet: units that interleave non-touch
+        // messages (F30 retrofit, ~170/s) never leave it quiet, and those messages say nothing about the fingers.
+        {
             long gap = (now.tv_sec - lastFrame.tv_sec) * 1000 + (now.tv_usec - lastFrame.tv_usec) / 1000;
             int cnt = 0;
             for (int j = 0; j < NS; ++j) if (active[j]) ++cnt;
@@ -347,7 +349,8 @@ void* forwardMain(void* p) {
                 for (int k = 0; k < NS && ne < MAXEV; ++k)
                     if (active[k]) { emitUp(evs[ne++], active, cx, cy, NS, k, cx[k], cy[k]); needDown[k] = true; }
             }
-        } else {
+        }
+        if (sr > 0) {
             sockaddr_in src;
             socklen_t sl = sizeof(src);
             memset(&src, 0, sizeof(src));
@@ -392,7 +395,6 @@ void* forwardMain(void* p) {
             TouchMsg msgs[kTouchMaxMsgs];
             const int nm = reasm.feed(buf, (size_t)n, msgs, kTouchMaxMsgs);
             if (nm < 0) continue;
-            lastFrame = now;
             if (!layoutLogged) {
                 layoutLogged = true;
                 printf("[TouchFwd] first touch datagram: %d bytes (%s)\n", (int)n,
@@ -418,6 +420,7 @@ void* forwardMain(void* p) {
                                otherMsgs == 3 ? " (not logged again)" : "");
                     continue;
                 }
+                lastFrame = now;   // only real touch frames count for the idle release
 
                 if (declared >= 2) {
                     ++multiFrames;
