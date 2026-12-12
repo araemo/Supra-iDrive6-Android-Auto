@@ -26,7 +26,7 @@
        "unset": "As ticked on iDrive", "applies": "app-start"},
       {"key": "NBT_KOMBI_NAV_APPROACH", "label": "Show directions", "type": "select",
        "description": "When the next turn shows in the cluster and the HUD, as on iDrive in Settings > Cluster & HUD > Show directions. Set here, it wins over that page.",
-       "values": [{"value": "idrive", "label": "Like iDrive navigation"}, {"value": "time", "label": "Shortly before the turn"},
+       "values": [{"value": "idrive", "label": "Like iDrive navigation (default)"}, {"value": "time", "label": "Shortly before the turn"},
                   {"value": "distance", "label": "In the last mile"}, {"value": "off", "label": "At any distance"}],
        "unset": "As chosen on iDrive", "applies": "app-start"},
       {"key": "NBT_NO_LOG", "label": "Disable logging (performance test)", "type": "bool",
