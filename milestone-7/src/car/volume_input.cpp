@@ -7,7 +7,7 @@
 namespace nbt {
 namespace car {
 
-VolumeInput::VolumeInput() : cb_(NULL), user_(NULL) {}
+VolumeInput::VolumeInput() : cb_(NULL), user_(NULL), step_cb_(NULL), step_user_(NULL) {}
 
 bool VolumeInput::attach(most::Client& client, VolumeCb cb, void* user) {
     cb_ = cb;
@@ -17,6 +17,21 @@ bool VolumeInput::attach(most::Client& client, VolumeCb cb, void* user) {
               client.addLinkListener(&VolumeInput::linkTramp, this);
     if (!ok) printf("[Volume] no room on the MOST client: the car's volume will not be followed\n");
     return ok;
+}
+
+bool VolumeInput::attachSteps(most::Client& client, VolumeStepCb cb, void* user) {
+    step_cb_ = cb;
+    step_user_ = user;
+    bool ok = client.addRoute(0x15, most::kAny, 0x401, most::kOpStatus, &VolumeInput::stepTramp, this) &&
+              client.addRoute(0x15, most::kAny, 0xC01, most::kOpStatus, &VolumeInput::stepTramp, this);
+    if (!ok) printf("[Volume] no room on the MOST client: volume steps will not be followed\n");
+    return ok;
+}
+
+void VolumeInput::stepTramp(const most::View& m, void* self) {
+    VolumeInput* v = static_cast<VolumeInput*>(self);
+    const VolumeStep s = volumeStep(m.fkt, m.data, m.len);
+    if (s != kStepNone && v->step_cb_) v->step_cb_(s, v->step_user_);
 }
 
 void VolumeInput::statusTramp(const most::View& m, void* self) { static_cast<VolumeInput*>(self)->onStatus(m); }

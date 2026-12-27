@@ -113,6 +113,7 @@
 #include "car/ccs_input.hpp"
 #include "car/favourite_preview.hpp"
 #include "car/volume_input.hpp"
+#include "car/mute_pause.hpp"
 #include "car/input_activity.hpp"
 #include "car/gps.hpp"
 #include "car/vehicle.hpp"
@@ -1989,10 +1990,13 @@ static void onCarInput(const char* what, void*) {
     if (monoMs() - s_logged > 2000u) { s_logged = monoMs(); printf("[Input] driver input: %s\n", what); }
 }
 
+static void mutePauseLevel(int level, int type);   // below, with the audio source
+
 // Car volume level (AudioMaster FBlock 0x20 fkt 0x0C08, car-verified 2026-11-03, car/volume_level.hpp): mirror it on
 // the overlay. This is the value the amplifier actually applied, so the pill always matches what the driver hears.
 // From g_carVolume on the DSI callback thread.
 static void onCarVolume(const nbt::car::CarVolume& v, void*) {
+    mutePauseLevel(v.level, v.min);   // "min" is the TYPE of volume: 0 = entertainment
     const int pct = nbt::car::VolumeLevel::percent(v.level, v.max);
     struct timespec ts;   // 64-bit ms, same base as SpeechOut (monoMs() wraps at 32 bit)
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2244,6 +2248,14 @@ static void onMediaStatus(uint16_t msg_id, const uint8_t* body, size_t len, void
 #endif
 }
 
+// The phone's last media status says playing (state 2). Any thread.
+static bool mediaPlaying() {
+    pthread_mutex_lock(&g_mediaMutex);
+    const bool p = g_media.state == 2;
+    pthread_mutex_unlock(&g_mediaMutex);
+    return p;
+}
+
 // One press: a media key acts on the down edge, and the phone expects the release too.
 static void sendMediaKey(uint32_t key, const char* what) {
     if (!g_mediaKeysToPhone) { printf("[Media] %s ignored: audio mode is Bluetooth\n", what); return; }
@@ -2353,12 +2365,98 @@ static void onRadioChange(void* user) { static_cast<nbt::AASession*>(user)->post
 static void onBrowserRouteReleased(void*) { g_srcTracker.noteReleasedByUs(); }
 static void onBrowserRouteGranted(uint32_t conn, void*) { g_srcTracker.setMediaConn((uint16_t)conn); g_srcTracker.noteHeldByUs(); }
 
+// Mute -> pause (car/mute_pause.hpp): native audio only. The car's mute pauses the phone at once; turning the volume down
+// to 0 pauses after NBT_MUTE_PAUSE_HOLD_MS (default 250, 100..5000; checked on the main loop tick). Volume back: play
+// again (NBT_MUTE_RESUME=0: never). NBT_MUTE_PAUSE=0: off.
+static pthread_mutex_t g_mutePauseLock = PTHREAD_MUTEX_INITIALIZER;
+static nbt::car::MutePause* g_mutePause = NULL;   // NULL: off. Set once, before the MOST client starts.
+
+static void mutePauseInit() {
+    if (nbt::envFlag("NBT_MUTE_PAUSE") == 0) { printf("[MutePause] off (NBT_MUTE_PAUSE=0)\n"); return; }
+    const char* h = getenv("NBT_MUTE_PAUSE_HOLD_MS");
+    int hold = (h && *h) ? atoi(h) : 250;
+    hold = hold < 100 ? 100 : hold > 5000 ? 5000 : hold;
+    const bool resume = nbt::envFlag("NBT_MUTE_RESUME") != 0;
+    g_mutePause = new nbt::car::MutePause((uint32_t)hold, resume);
+    printf("[MutePause] on: the car's mute pauses the phone, so does turning the volume to 0 for %d ms; volume back %s\n",
+           hold, resume ? "plays again" : "does not play (NBT_MUTE_RESUME=0)");
+}
+
+static nbt::car::MutePause::Now mutePauseNow() {
+    return nbt::car::MutePause::Now((uint32_t)monoMs(), g_mediaKeysToPhone && g_sessionActive,
+                                    !g_srcTracker.haveSignal() || g_srcTracker.owned(), mediaPlaying());
+}
+
+// Outside g_mutePauseLock: sends the key and says why.
+static void mutePauseAct(nbt::car::MutePause::Action a, nbt::car::MutePause::Why why) {
+    typedef nbt::car::MutePause MP;
+    if (a == MP::kPause) {
+        printf("[MutePause] %s: pausing the phone\n", why == MP::kMuted ? "the car is muted" : "volume turned to 0");
+        sendMediaKey(nbt::AAK_MEDIA_PAUSE, "mute -> pause");
+    } else if (a == MP::kPlay) {
+        printf("[MutePause] volume is back: playing again (we paused it)\n");
+        sendMediaKey(nbt::AAK_MEDIA_PLAY, "unmute -> play");
+    } else if (why == MP::kSourceLost) {
+        printf("[MutePause] another source has the speakers: will not play on unmute\n");
+    } else if (why == MP::kPlayedMeanwhile) {
+        printf("[MutePause] the phone plays again already: nothing to do on unmute\n");
+    } else if (why == MP::kNoResume) {
+        printf("[MutePause] volume is back: not playing (NBT_MUTE_RESUME=0)\n");
+    }
+}
+
+// DSI callback thread: a volume step, a volume level, a ConnectionMaster table (after g_srcTracker has read it).
+static void onCarVolumeStep(nbt::car::VolumeStep s, void*) {
+    if (!g_mutePause) return;
+    pthread_mutex_lock(&g_mutePauseLock);
+    g_mutePause->onStep(s, (uint32_t)monoMs());
+    pthread_mutex_unlock(&g_mutePauseLock);
+}
+static void mutePauseLevel(int level, int type) {
+    if (!g_mutePause) return;
+    const nbt::car::MutePause::Now now = mutePauseNow();
+    pthread_mutex_lock(&g_mutePauseLock);
+    const nbt::car::MutePause::Action a = g_mutePause->onLevel(level, type, now);
+    const nbt::car::MutePause::Why why = g_mutePause->why();
+    pthread_mutex_unlock(&g_mutePauseLock);
+    mutePauseAct(a, why);
+}
+static void mutePauseTable(const uint8_t* p, size_t n) {
+    if (!g_mutePause) return;
+    const nbt::car::MutePause::Now now = mutePauseNow();
+    const uint16_t conn = g_srcTracker.mediaConn();
+    pthread_mutex_lock(&g_mutePauseLock);
+    const nbt::car::MutePause::Action a = g_mutePause->onTable(p, n, conn, now);
+    const nbt::car::MutePause::Why why = g_mutePause->why();
+    pthread_mutex_unlock(&g_mutePauseLock);
+    mutePauseAct(a, why);
+}
+
+// Main loop, every tick.
+static void mutePauseTick() {
+    if (!g_mutePause) return;
+    const nbt::car::MutePause::Now now = mutePauseNow();
+    pthread_mutex_lock(&g_mutePauseLock);
+    const nbt::car::MutePause::Action a = g_mutePause->tick(now);
+    const nbt::car::MutePause::Why why = g_mutePause->why();
+    pthread_mutex_unlock(&g_mutePauseLock);
+    mutePauseAct(a, why);
+}
+
+static void mutePauseReset() {
+    if (!g_mutePause) return;
+    pthread_mutex_lock(&g_mutePauseLock);
+    g_mutePause->reset();
+    pthread_mutex_unlock(&g_mutePauseLock);
+}
+
 // The ConnectionMaster table is broadcast to every screen after each source change. Feed it to the tracker, then tell
 // the cluster pop-up whether Android Auto owns the source; until the first usable C03 the pop-up keeps its play-state
 // fallback. (The pause-on-source-switch consumer, which uses the kHandAway return, is a separate follow-up.)
 static void onConnectionTable(const nbt::most::View& m, void*) {
     g_srcTracker.onC03(m.len ? m.data : NULL, m.len, false);
     if (g_srcTracker.haveSignal()) g_fKombiList.setSourceOwned(g_srcTracker.owned());
+    mutePauseTable(m.len ? m.data : NULL, m.len);
 }
 
 // The car's heading (DSI callback thread, about 1 Hz) -> AA COMPASS sensor. Kept between sessions.
@@ -2912,6 +3010,7 @@ int main(int argc, char* argv[]) {
     // Steering-wheel / control-port media keys go to the phone only when its media does not come over A2DP: in Bluetooth
     // mode the car's own AVRCP handling already owns those keys (audio/media_state.hpp, car/mfl.hpp).
     g_mediaKeysToPhone = audio_mode != nbt::AUDIO_MODE_BT;
+    if (audio_mode == nbt::AUDIO_MODE_BROWSER) mutePauseInit();   // Bluetooth: the car pauses over AVRCP itself
     g_wheelMediaKeys = nbt::lciMediaKeysEnabled();
     printf("[Media] steering-wheel media keys: %s\n",
            g_wheelMediaKeys ? (nbt::nativeAudioActive() ? "on (native audio: always on; NBT_LCI_MEDIA in nbt-aad.env "
@@ -3180,13 +3279,16 @@ int main(int argc, char* argv[]) {
         else
             fKombiList = g_most.requireConsumer("F-series cluster list", g_fKombiList.attach(g_most, mode));
     }
-    // The pop-up follows the real audio source: subscribe to the ConnectionMaster table (0x03/C03) so a source switch
-    // takes effect at once, instead of the play-state pausedMs_ guess. Before g_most.start(), only when the list runs.
-    if (fKombiList) {
+    // The pop-up and mute -> pause follow the real audio source: subscribe to the ConnectionMaster table (0x03/C03) so a source switch
+    // takes effect at once, instead of the play-state pausedMs_ guess. Before g_most.start(), only when one of them runs.
+    if (fKombiList || g_mutePause) {
         if (!g_most.requireConsumer("connection table (0x03/C03)",
                                     g_most.addRoute(0x03, nbt::most::kAny, 0xC03, nbt::most::kOpStatus, &onConnectionTable, NULL)))
-            printf("[FKombiList] could not register the ConnectionMaster (0x03/C03) route; the pop-up falls back to play-state.\n");
+            printf("[Main] could not register the ConnectionMaster (0x03/C03) route: the cluster pop-up goes by the "
+                   "play-state, the car's mute does not pause the phone.\n");
     }
+    if (g_mutePause && !g_most.requireConsumer("volume steps", g_carVolume.attachSteps(g_most, &onCarVolumeStep, NULL)))
+        printf("[Main] volume steps not followed: turning the volume to 0 does not pause the phone.\n");
     g_most.setRawLog(getenv("NBT_KNOB_RAW") != NULL);
     if (!g_most.start("NBTAAD_MOST"))
         printf("[Main] MOST unavailable: continuing Android Auto without MOST features.\n");
@@ -3374,6 +3476,8 @@ int main(int argc, char* argv[]) {
         if (log_sync_ticks == 2400 && unlink(nbt::dataFile(kBootGuardName).c_str()) == 0)
             printf("[Main] running for 10 min: autostart bootloop guard cleared\n");
         if (act && !was_active) { g_userExit = 0; g_carExit = 0; }   // a new phone session comes up in Android Auto
+        if (act != was_active) mutePauseReset();                      // nothing paused by us carries over
+        mutePauseTick();
         if (g_backState == 1 && (uint32_t)(monoMs() - g_backDownMs) >= backHoldMs()) {
             // Car-side minimize, like reverse: only the overlay goes down. Telling the phone (unrequested UNFOCUSED,
             // NBT_BACK_HOLD_FOCUS=1) can make it ask for the screen right back, which re-showed AA at once.

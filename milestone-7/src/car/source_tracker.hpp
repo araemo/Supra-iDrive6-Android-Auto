@@ -102,6 +102,7 @@ public:
     void noteHeldByUs()            { pthread_mutex_lock(&mu_); selfReleased_ = false; pthread_mutex_unlock(&mu_); }
     void reset()                   { pthread_mutex_lock(&mu_); owned_ = false; selfReleased_ = false; haveSignal_ = false; base_.clear(); pthread_mutex_unlock(&mu_); }
 
+    uint16_t mediaConn() const { pthread_mutex_lock(&mu_); uint16_t v = mediaConn_; pthread_mutex_unlock(&mu_); return v; }
     bool haveSignal() const { pthread_mutex_lock(&mu_); bool v = haveSignal_; pthread_mutex_unlock(&mu_); return v; }
     bool owned() const      { pthread_mutex_lock(&mu_); bool v = owned_;      pthread_mutex_unlock(&mu_); return v; }
 
